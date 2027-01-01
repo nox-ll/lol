@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="theme-color" content="#030405">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-180.png">
+<title>Privat</title>
+<style>
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{margin:0;height:100%}
+body{background:#030405;color:#ededed;font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;color-scheme:dark;display:grid;place-items:center;padding:16px}
+form{width:min(380px,100%);display:grid;gap:12px;padding:24px;border:1px solid #262626;border-radius:16px;background:#0d0d0d}
+h1{margin:0;font-size:18px;font-weight:600}
+p{margin:0;color:#9a9a9a;font-size:13px}
+label{font-size:12.5px;color:#9a9a9a}
+.f{display:grid;gap:6px}
+input{width:100%;min-height:44px;padding:8px 12px;border:1px solid #262626;border-radius:10px;background:#070707;color:inherit;font-size:16px}
+button{min-height:42px;padding:0 18px;border-radius:999px;border:1px solid #f4f4f4;background:#f4f4f4;color:#050505;font:500 14px system-ui,sans-serif;cursor:pointer}
+button.plain{background:#0d0d0d;color:#ededed;border-color:#262626}
+button[disabled]{opacity:.5}
+#err{color:#e89aa0;min-height:1.4em}
+#key{padding:12px;border:1px solid #262626;border-radius:10px;background:#070707;color:#ededed;font:12px ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere;user-select:all}
+:focus-visible{outline:2px solid #fff;outline-offset:2px}
+</style>
+</head>
+<body>
+<form id="f" novalidate hidden>
+  <h1>Privat</h1>
+  <p id="txt"></p>
+  <div class="f"><label for="pw">Passwort</label><input id="pw" type="password" autocomplete="current-password"></div>
+  <div class="f" id="b2" hidden><label for="pw2">Passwort wiederholen</label><input id="pw2" type="password" autocomplete="new-password"></div>
+  <p id="err" role="alert"></p>
+  <button id="go" type="submit">Öffnen</button>
+  <div class="f" id="kb" hidden>
+    <p>Dieser Schlüssel ist nicht geheim. Mit ihm lässt sich nur verschließen, öffnen kann allein dein Passwort.</p>
+    <p id="key"></p>
+    <button class="plain" id="cp" type="button">Schlüssel kopieren</button>
+  </div>
+</form>
+<script>
+// Öffentlich liegt hier nur diese Abfrage. Die eigentliche Seite (app.enc) und die Daten (data.enc) sind verschlossen.
+// Aus dem Passwort entsteht ein Schlüsselpaar (PBKDF2, X25519); der geheime Teil bleibt auf dem Gerät.
+(async () => {
+  const $ = id => document.getElementById(id), enc = new TextEncoder(), KEY = 'kz-seed', ITER = 600000;
+  const b64u = {
+    to: bytes => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
+    from: s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0))
+  };
+  const seedFrom = async (pw, salt, iter) => new Uint8Array(await crypto.subtle.deriveBits({name: 'PBKDF2', hash: 'SHA-256', salt, iterations: iter},
+    await crypto.subtle.importKey('raw', enc.encode(pw), 'PBKDF2', false, ['deriveBits']), 256));
+  const privFrom = seed => crypto.subtle.importKey('pkcs8', new Uint8Array([0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x6e, 0x04, 0x22, 0x04, 0x20, ...seed]), {name: 'X25519'}, true, ['deriveBits']);
+  const pubOf = async seed => (await crypto.subtle.exportKey('jwk', await privFrom(seed))).x;
+  async function openBox(box, seed) {
+    const epk = b64u.from(box.epk);
+    const shared = await crypto.subtle.deriveBits({name: 'X25519', public: await crypto.subtle.importKey('raw', epk, {name: 'X25519'}, false, [])}, await privFrom(seed), 256);
+    const key = await crypto.subtle.deriveKey({name: 'HKDF', hash: 'SHA-256', salt: epk, info: enc.encode('kz-v1')},
+      await crypto.subtle.importKey('raw', shared, 'HKDF', false, ['deriveKey']), {name: 'AES-GCM', length: 256}, false, ['decrypt']);
+    return JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name: 'AES-GCM', iv: b64u.from(box.iv)}, key, b64u.from(box.ct))));
+  }
+  const getJson = async f => { try { const r = await fetch(f + '?t=' + Date.now(), {cache: 'no-store'}); return r.ok ? await r.json() : null; } catch { return null; } };
+  const say = m => { $('err').textContent = m; };
+  // Lädt die verschlossene Seite und ersetzt diese Abfrage durch sie.
+  async function run(seed) {
+    const box = await getJson('app.enc');
+    if (!box) return false;
+    const app = await openBox(box, seed);
+    document.open(); document.write(app.html); document.close();
+    return true;
+  }
+  if (!(window.crypto && crypto.subtle)) { $('f').hidden = false; $('go').hidden = true; say('Dieser Browser kann die Seite nicht öffnen. Nimm einen aktuellen Browser.'); return; }
+  const pub = await getJson('pub.json'), saved = (() => { try { return localStorage.getItem(KEY); } catch { return null; } })();
+  if (pub && saved) { try { if (await pubOf(b64u.from(saved)) === pub.pub && await run(b64u.from(saved))) return; } catch {} }
+  const setup = !pub;
+  $('txt').textContent = setup ? 'Erste Einrichtung: Wähl ein Passwort, am besten vier zufällige Wörter. Es bleibt auf deinen Geräten und lässt sich nicht zurücksetzen.' : '';
+  $('b2').hidden = !setup; $('go').textContent = setup ? 'Schlüssel erzeugen' : 'Öffnen'; $('f').hidden = false;
+  $('cp').onclick = () => navigator.clipboard.writeText($('key').textContent).then(() => { $('cp').textContent = 'Kopiert'; }, () => {});
+  $('f').addEventListener('submit', async e => {
+    e.preventDefault();
+    const pw = $('pw').value;
+    if (setup && pw.length < 10) return say('Das Passwort braucht mindestens 10 Zeichen.');
+    if (setup && pw !== $('pw2').value) return say('Die beiden Eingaben sind verschieden.');
+    say(''); $('go').disabled = true;
+    try {
+      const salt = setup ? crypto.getRandomValues(new Uint8Array(16)) : b64u.from(pub.salt), seed = await seedFrom(pw, salt, setup ? ITER : pub.iter), mine = await pubOf(seed);
+      if (!setup && mine !== pub.pub) return say('Das Passwort stimmt nicht.');
+      try { localStorage.setItem(KEY, b64u.to(seed)); } catch {}
+      if (setup) { $('key').textContent = ['kz1', b64u.to(salt), ITER, mine].join('.'); $('kb').hidden = false; $('go').hidden = true; }
+      else if (!(await run(seed))) say('Die Seite ist noch nicht bereit. Versuch es später noch einmal.');
+    } catch { say('Das hat nicht geklappt. Lade die Seite neu und versuch es noch einmal.'); } finally { const g = $('go'); if (g) g.disabled = false; } // nach dem Öffnen gibt es diese Abfrage nicht mehr
+  });
+})();
+</script>
+</body>
+</html>
